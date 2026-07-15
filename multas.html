@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Multas — Grupo Energisa</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://unpkg.com/xlsx/dist/xlsx.full.min.js"></script>
+<script src="https://res.cdn.office.net/teams-js/2.24.0/js/MicrosoftTeams.min.js"></script>
+<script src="https://alcdn.msauth.net/browser/3.18.0/js/msal-browser.min.js"></script>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+body{background:#f0f4f8;font-family:"Segoe UI",sans-serif;}
+::-webkit-scrollbar{width:5px;height:5px;}
+::-webkit-scrollbar-track{background:#e8eef5;}
+::-webkit-scrollbar-thumb{background:#b8cfe0;border-radius:3px;}
+textarea,input{font-family:"Segoe UI",sans-serif;}
+@keyframes spin{to{transform:rotate(360deg);}}
+details summary{list-style:none;}
+details summary::-webkit-details-marker{display:none;}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+
+const { useState, useMemo, useCallback, useRef, useEffect } = React;
+
+// =====================================================================
+// CONFIGURAÇÃO DO AZURE AD — preencher com o time de TI antes de publicar
+// =====================================================================
+const AAD_CONFIG = {
+  clientId: "SUBSTITUIR-PELO-CLIENT-ID-DO-APP-REGISTRATION",
+  tenantId: "SUBSTITUIR-PELO-TENANT-ID-DA-ENERGISA",
+  redirectUri: window.location.origin + window.location.pathname,
+};
+const GRAPH_SCOPES = ["Mail.Send"];
+
+let msalInstance = null;
+function getMsal(){
+  if(!msalInstance && window.msal){
+    msalInstance = new msal.PublicClientApplication({
+      auth:{
+        clientId: AAD_CONFIG.clientId,
+        authority: "https://login.microsoftonline.com/"+AAD_CONFIG.tenantId,
+        redirectUri: AAD_CONFIG.redirectUri,
+      },
+      cache:{ cacheLocation:"sessionStorage" },
+    });
+  }
+  return msalInstance;
+}
+
+async function graphLogin(){
+  const app = getMsal();
+  if(!app) throw new Error("MSAL não carregado. Verifique a conexão com alcdn.msauth.net.");
+  const accounts = app.getAllAccounts();
+  if(accounts.length>0){
+    try{
+      const r = await app.acquireTokenSilent({ scopes:GRAPH_SCOPES, account:accounts[0] });
+      return r.accessToken;
+    }catch(e){ /* cai para popup abaixo */ }
+  }
+  const r = await app.loginPopup({ scopes:GRAPH_SCOPES, prompt:"select_account" });
+  const r2 = await app.acquireTokenSilent({ scopes:GRAPH_SCOPES, account:r.account });
+  return r2.accessToken;
+}
+
+async function graphSendMail(token, toList, ccList, subject, htmlBody){
+  const message = {
+    message:{
+      subject: subject,
+      body:{ contentType:"HTML", content: htmlBody },
+      toRecipients: toList.map(addr=>({ emailAddress:{ address: addr.trim() } })),
+      ccRecipients: (ccList||[]).map(addr=>({ emailAddress:{ address: addr.trim() } })),
+    },
+    saveToSentItems: true,
+  };
+  const resp = await fetch("https://graph.microsoft.com/v1.0/me/sendMail",{
+    method:"POST",
+    headers:{ "Authorization":"Bearer "+token, "Content-Type":"application/json" },
+    body: JSON.stringify(message),
+  });
+  if(!resp.ok){
+    const txt = await resp.text().catch(()=> "");
+    throw new Error("Graph sendMail falhou ("+resp.status+"): "+txt.slice(0,300));
+  }
+}
+
+const T = {
+  bg0:"#f0f4f8",bg1:"#ffffff",bg2:"#e8eef5",bg3:"#dbe5f0",bg4:"#ccd8e8",
+  border:"#b8cfe0",muted:"#6b8aa8",body:"#2d4a66",bright:"#0f2d4a",
+  copper:"#1565c0",copperL:"#1976d2",
+  ok:"#2e7d32",okL:"#388e3c",
+  warn:"#e65100",warnL:"#f57c00",
+  danger:"#c62828",dangerL:"#d32f2f",
+  blue:"#1565c0",blueL:"#1976d2",
+};
+const mono = {fontFamily:"Consolas,monospace"};
+const sans = {fontFamily:'"Segoe UI",sans-serif'};
+const fmtMoney = v => "R$ "+Number(v||0).toLocaleString("pt-BR",{minimumFractionDigits:2,maximumFractionDigits:2});
+const fmtDate  = v => v instanceof Date ? v.toLocaleDateString("pt-BR") : (v?String(v):"—");
+const fmtInt   = v => (v==null||v==="")?"—":Number(v).toLocaleString("pt-BR");
+
+// =====================================================================
+// Template do e-mail (padrão) — pode ser editado na tela de envio
+// =====================================================================
+const DEFAULT_ASSUNTO = "Multas - {{fornecedor}} - {{data_envio}}";
+const DEFAULT_CORPO = "Prezado fornecedor!\n\nSeguem abaixo os atrasos ocorridos nas entregas dos materiais gerando multas a serem glosadas mediante pagamento das notas fiscais.\n\n{{tabela}}\n\nCerta de vossa colaboração pedimos um retorno em até 2 dias úteis a contar deste e-mail para concluirmos o processo, caso o contrário estaremos aplicando o valor das multas automaticamente.\n\nNão serão aceitas quaisquer justificativas enviadas após esse prazo.";
+
+const TABLE_COLS = [
+  {key:"energisa",     th:"Energisa",            align:"left"},
+  {key:"ocm",          th:"OCM",                 align:"left"},
+  {key:"notaFiscal",   th:"Nota Fiscal",         align:"left"},
+  {key:"dataEmissao",  th:"Data Emissão",        align:"center", fmt:fmtDate},
+  {key:"dataEntrega",  th:"Data Efetiva Entrega",align:"center", fmt:fmtDate},
+  {key:"diasAtraso",   th:"Dias de Atraso",      align:"right",  fmt:fmtInt},
+  {key:"valorMulta",   th:"Valor da Multa",      align:"right",  fmt:fmtMoney},
+  {key:"vencimento",   th:"Vencimento",          align:"center", fmt:fmtDate},
+  {key:"prazoPagamento",th:"Prazo Pagamento",    align:"left"},
+];
+
+function vbsAssign(varName,str){
+  var s=String(str==null?"":str).replace(/\r/g,"").replace(/\n/g," ");
+  if(s.length===0)return varName+" = \"\"";
+  var out=varName+" = \"\"";
+  for(var i=0;i<s.length;i+=200){
+    var chunk=s.slice(i,i+200).replace(/"/g,"\"\"");
+    out+="\r\n"+varName+" = "+varName+" & \""+chunk+"\"";
+  }
+  return out;
+}
+
+function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+
+function renderTpl(tpl, forn, linhas) {
+  const dataEnvio = new Date().toLocaleDateString("pt-BR");
+  const header = TABLE_COLS.map(c=>c.th).join(" | ");
+  const sep    = header.split(" | ").map(h=>"-".repeat(Math.max(h.length,3))).join("|");
+  const body   = linhas.map(function(r){
+    return TABLE_COLS.map(function(c){
+      var v=r[c.key];
+      return c.fmt?c.fmt(v):(v==null||v===""?"—":String(v));
+    }).join(" | ");
+  });
+  const tabela = [header,sep].concat(body).join("\n");
+  return tpl
+    .replace(/\{\{fornecedor\}\}/g, forn)
+    .replace(/\{\{data_envio\}\}/g, dataEnvio)
+    .replace(/\{\{tabela\}\}/g, tabela);
+}
+
+function htmlTable(linhas){
+  var cell="border:1px solid #b8cfe0;padding:6px 10px;font-size:12px;color:#2d4a66;";
+  var head="border:1px solid #1565c0;padding:6px 10px;font-size:11px;background:#1565c0;color:#ffffff;text-align:left;";
+  var ths=TABLE_COLS.map(function(c){
+    return "<th style=\""+head+(c.align==="right"?"text-align:right;":c.align==="center"?"text-align:center;":"")+"\">"+escHtml(c.th)+"</th>";
+  }).join("");
+  var body=linhas.map(function(r){
+    var tds=TABLE_COLS.map(function(c){
+      var v=r[c.key];
+      var disp=c.fmt?c.fmt(v):(v==null||v===""?"—":String(v));
+      var al=c.align==="right"?"text-align:right;white-space:nowrap;":c.align==="center"?"text-align:center;white-space:nowrap;":"";
+      return "<td style=\""+cell+al+"\">"+escHtml(disp)+"</td>";
+    }).join("");
+    return "<tr>"+tds+"</tr>";
+  }).join("");
+  return "<table cellspacing=\"0\" cellpadding=\"0\" style=\"border-collapse:collapse;font-family:Segoe UI,Arial,sans-serif;margin-top:8px;\">"+
+    "<tr>"+ths+"</tr>"+body+"</table>";
+}
+
+function renderHtmlBody(tpl,forn,linhas){
+  var dataEnvio=new Date().toLocaleDateString("pt-BR");
+  var parts=String(tpl).split("{{tabela}}");
+  var htmlParts=parts.map(function(p){
+    return escHtml(p)
+      .replace(/\{\{fornecedor\}\}/g,escHtml(forn))
+      .replace(/\{\{data_envio\}\}/g,escHtml(dataEnvio))
+      .replace(/\n/g,"<br>");
+  });
+  return "<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#2d4a66;line-height:1.6;\">"+
+    htmlParts.join(htmlTable(linhas))+"</div>";
+}
+
+function buildVbs(porForn,contacts,assunto,corpo,testMode,testEmail){
+  var L=[];
+  L.push("' Script de envio automatico - Multas / Grupo Energisa");
+  L.push("' Gerado pelo app. Requer Outlook Classico aberto. Duplo-clique para executar.");
+  L.push("Option Explicit");
+  L.push("Dim ol, mail, s, b, enviados, falhas");
+  L.push("enviados = 0");
+  L.push("falhas = 0");
+  L.push("On Error Resume Next");
+  L.push("Set ol = CreateObject(\"Outlook.Application\")");
+  L.push("On Error GoTo 0");
+  L.push("If ol Is Nothing Then");
+  L.push("  MsgBox \"Nao foi possivel abrir o Outlook. Abra o Outlook Classico e execute novamente.\", vbCritical, \"Multas\"");
+  L.push("  WScript.Quit");
+  L.push("End If");
+  porForn.forEach(function(entry){
+    var forn=entry[0], linhas=entry[1];
+    var tos=(contacts.fornMap[forn]||[]);
+    if(!tos.length) return;
+    var toStr=testMode?String(testEmail||""):tos.join("; ");
+    var ccStr=testMode?"":((contacts.cc||[]).join("; "));
+    var subj=renderTpl(assunto,forn,linhas);
+    if(testMode) subj="[TESTE] "+subj;
+    var body=renderHtmlBody(corpo,forn,linhas);
+    L.push("");
+    L.push("' ===================== "+String(forn).replace(/[\r\n]/g," ")+" =====================");
+    L.push("On Error Resume Next");
+    L.push("Set mail = ol.CreateItem(0)");
+    L.push("mail.To = \""+toStr.replace(/"/g,"\"\"")+"\"");
+    L.push("mail.CC = \""+ccStr.replace(/"/g,"\"\"")+"\"");
+    L.push(vbsAssign("s",subj));
+    L.push("mail.Subject = s");
+    L.push(vbsAssign("b",body));
+    L.push("mail.HTMLBody = b");
+    L.push("mail.Send");
+    L.push("If Err.Number = 0 Then");
+    L.push("  enviados = enviados + 1");
+    L.push("Else");
+    L.push("  falhas = falhas + 1");
+    L.push("  Err.Clear");
+    L.push("End If");
+    L.push("On Error GoTo 0");
+  });
+  L.push("");
+  L.push("MsgBox \"Multas - envio concluido.\" & vbCrLf & vbCrLf & \"E-mails enviados: \" & enviados & vbCrLf & \"Falhas: \" & falhas, vbInformation, \"Multas\"");
+  return L.join("\r\n");
+}
+function downloadVbs(text,filename){
+  var buf=new Uint8Array(2+text.length*2);
+  buf[0]=0xFF; buf[1]=0xFE;
+  for(var i=0;i<text.length;i++){var c=text.charCodeAt(i);buf[2+i*2]=c&0xFF;buf[2+i*2+1]=(c>>8)&0xFF;}
+  var blob=new Blob([buf],{type:"application/octet-stream"});
+  var url=URL.createObjectURL(blob);
+  var a=document.createElement("a");a.href=url;a.download=filename;document.body.appendChild(a);a.click();
+  setTimeout(function(){document.body.removeChild(a);URL.revokeObjectURL(url);},1200);
+}
+
+function readWb(file){
+  return new Promise(function(res,rej){
+    var rd=new FileReader();
+    rd.onload=function(e){try{res(XLSX.read(e.target.result,{type:"array",cellDates:true}));}catch(err){rej(err);}};
+    rd.onerror=rej;
+    rd.readAsArrayBuffer(file);
+  });
+}
+
+// Colunas: B=Energisa C=OCM E=Fornecedor K=Nota Fiscal L=Data Emissão
+// M=Data Efetiva Entrega N=Dias Atraso Q=Valor Multa W=Vencimento Z=Prazo Pagamento AA=Aplicar multa?
+function parseMultas(wb){
+  var ws=wb.Sheets[wb.SheetNames[0]];
+  var rows=XLSX.utils.sheet_to_json(ws,{header:1,defval:null});
+  var out=[];
+  for(var i=1;i<rows.length;i++){
+    var r=rows[i];
+    if(!r||r.every(function(v){return v==null||v==="";}))continue;
+    var forn=String(r[4]||"").trim();
+    if(!forn)continue;
+    var aaRaw=String(r[26]||"").trim().toLowerCase();
+    out.push({
+      id:i,
+      fornecedor:forn,
+      energisa:r[1],
+      ocm:r[2],
+      notaFiscal:r[10],
+      dataEmissao:r[11] instanceof Date?r[11]:null,
+      dataEntrega:r[12] instanceof Date?r[12]:null,
+      diasAtraso:r[13],
+      valorMulta:parseFloat(r[16])||0,
+      vencimento:r[22] instanceof Date?r[22]:null,
+      prazoPagamento:r[25],
+      aplicar:aaRaw==="sim",
+    });
+  }
+  return out;
+}
+function parseEmails(wb){
+  var rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,defval:null});
+  var cc=[],fornMap={};
+  for(var i=0;i<rows.length;i++){
+    var r=rows[i],col0=String(r[0]||"").trim(),col1=String(r[1]||"").trim();
+    if(!col0&&!col1)continue;
+    if(col0.toUpperCase()==="CC"){r.slice(1).forEach(function(v){var e=String(v||"").trim();if(e.includes("@"))cc.push(e);});}
+    else if(col0&&col1.includes("@")){if(!fornMap[col0])fornMap[col0]=[];fornMap[col0].push(col1);r.slice(2).forEach(function(v){var e=String(v||"").trim();if(e.includes("@"))fornMap[col0].push(e);});}
+  }
+  return{cc:cc,fornMap:fornMap};
+}
+
+function Tag(props){
+  var label=props.label,color=props.color;
+  return React.createElement("span",{style:Object.assign({},mono,{fontSize:10,letterSpacing:"0.05em",textTransform:"uppercase",color:color,border:"1px solid "+color+"44",borderRadius:3,padding:"1px 5px",whiteSpace:"nowrap"})},label);
+}
+function UploadZone(props){
+  var label=props.label,hint=props.hint,file=props.file,onFile=props.onFile,ok=props.ok;
+  var ref=useRef();
+  var drag=useState(false);var setDrag=drag[1];drag=drag[0];
+  return React.createElement("div",{
+    onClick:function(){ref.current.click();},
+    onDragOver:function(e){e.preventDefault();setDrag(true);},
+    onDragLeave:function(){setDrag(false);},
+    onDrop:function(e){e.preventDefault();setDrag(false);if(e.dataTransfer.files[0])onFile(e.dataTransfer.files[0]);},
+    style:{border:"1.5px dashed "+(drag?T.copper:ok?T.ok:T.border),borderRadius:7,padding:"11px 14px",cursor:"pointer",background:ok?T.ok+"0a":T.bg2,transition:"all .12s"}
+  },
+    React.createElement("div",{style:{display:"flex",alignItems:"center",gap:8,marginBottom:3}},
+      React.createElement("span",{style:{fontSize:13,color:ok?T.okL:T.copper}},"📄"),
+      React.createElement("span",{style:{fontSize:12,fontWeight:600,color:ok?T.okL:T.bright}},label),
+      ok&&React.createElement(Tag,{label:"✓ carregado",color:T.okL})
+    ),
+    React.createElement("div",{style:{fontSize:11,color:T.muted}},ok?file.name:hint),
+    React.createElement("input",{ref:ref,type:"file",accept:".xlsx,.xlsm,.xls",style:{display:"none"},onChange:function(e){if(e.target.files[0])onFile(e.target.files[0]);}})
+  );
+}
+function Kpi(props){
+  return React.createElement("div",{style:{background:T.bg1,border:"1px solid "+T.border,borderRadius:7,padding:"11px 14px"}},
+    React.createElement("div",{style:Object.assign({},mono,{fontSize:9.5,textTransform:"uppercase",letterSpacing:"0.05em",color:T.muted,marginBottom:5})},props.label),
+    React.createElement("div",{style:Object.assign({},mono,{fontSize:22,fontWeight:500,color:props.color})},props.value)
+  );
+}
+
+function MultasApp(){
+  const [files,setFiles]=useState({multas:null,emails:null});
+  const [contacts,setContacts]=useState({cc:[],fornMap:{}});
+  const [rows,setRows]=useState([]);
+  const [selected,setSelected]=useState(new Set());
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState(null);
+  const [page,setPage]=useState("upload"); // upload | revisao | envio
+  const [somenteSim,setSomenteSim]=useState(true);
+  const [busca,setBusca]=useState("");
+  const [assunto,setAss]=useState(DEFAULT_ASSUNTO);
+  const [corpo,setCorp]=useState(DEFAULT_CORPO);
+  const [testMode,setTestMode]=useState(true);
+  const [testEmail,setTestEmail]=useState("");
+  const [scriptMsg,setScriptMsg]=useState(null);
+
+  const [inTeams,setInTeams]=useState(false);
+  const [authStatus,setAuthStatus]=useState("idle");
+  const [authError,setAuthError]=useState(null);
+  const [authAccount,setAuthAccount]=useState(null);
+  const [sendState,setSendState]=useState(null);
+
+  useEffect(()=>{
+    if(window.microsoftTeams){
+      window.microsoftTeams.app.initialize().then(()=>{
+        setInTeams(true);
+        window.microsoftTeams.app.getContext().then(ctx=>{
+          if(ctx&&ctx.user&&ctx.user.userPrincipalName) setTestEmail(p=>p||ctx.user.userPrincipalName);
+        }).catch(()=>{});
+      }).catch(()=>setInTeams(false));
+    }
+  },[]);
+
+  const handleFile=useCallback((key)=>(file)=>{
+    if(key==="emails"){readWb(file).then(wb=>{setContacts(parseEmails(wb));setFiles(p=>({...p,emails:file}));}).catch(()=>{});return;}
+    setLoading(true);setError(null);
+    readWb(file).then(wb=>{
+      const parsed=parseMultas(wb);
+      if(!parsed.length)throw new Error("Nenhuma linha com Fornecedor preenchido foi encontrada.");
+      setRows(parsed);
+      setSelected(new Set(parsed.filter(r=>r.aplicar).map(r=>r.id)));
+      setFiles(p=>({...p,multas:file}));
+    }).catch(e=>setError(e.message)).finally(()=>setLoading(false));
+  },[]);
+
+  const selecionarSomenteSim=useCallback(()=>{
+    setSelected(new Set(rows.filter(r=>r.aplicar).map(r=>r.id)));
+  },[rows]);
+  const selecionarTodos=useCallback(()=>{ setSelected(new Set(rows.map(r=>r.id))); },[rows]);
+  const limparSelecao=useCallback(()=>{ setSelected(new Set()); },[]);
+  const toggleRow=useCallback((id)=>{
+    setSelected(prev=>{ const next=new Set(prev); if(next.has(id))next.delete(id); else next.add(id); return next; });
+  },[]);
+
+  const filtered=useMemo(()=>{
+    var b=busca.trim().toLowerCase();
+    return rows.filter(r=>{
+      if(somenteSim&&!r.aplicar)return false;
+      if(b&&!(String(r.fornecedor).toLowerCase().includes(b)||String(r.notaFiscal).toLowerCase().includes(b)))return false;
+      return true;
+    });
+  },[rows,somenteSim,busca]);
+
+  const selecionadas=useMemo(()=>rows.filter(r=>selected.has(r.id)),[rows,selected]);
+
+  const totals=useMemo(()=>({
+    total:rows.length,
+    selecionadas:selecionadas.length,
+    valorSelecionado:selecionadas.reduce((s,r)=>s+(r.valorMulta||0),0),
+    fornecedores:new Set(selecionadas.map(r=>r.fornecedor)).size,
+  }),[rows,selecionadas]);
+
+  const porForn=useMemo(()=>{
+    var map={};
+    selecionadas.forEach(r=>{ (map[r.fornecedor]=map[r.fornecedor]||[]).push(r); });
+    return Object.entries(map).sort((a,b)=>a[0].localeCompare(b[0]));
+  },[selecionadas]);
+
+  const gerarScript=useCallback(()=>{
+    const comEmail=porForn.filter(([f])=>(contacts.fornMap[f]||[]).length>0);
+    const semEmail=porForn.filter(([f])=>!(contacts.fornMap[f]||[]).length).map(([f])=>f);
+    if(!comEmail.length){setScriptMsg({erro:"Nenhum fornecedor selecionado com e-mail cadastrado. Carregue a planilha de e-mails."});return;}
+    const vbs=buildVbs(porForn,contacts,assunto,corpo,testMode,testEmail);
+    const dataStr=new Date().toLocaleDateString("pt-BR").replace(/\//g,"-");
+    downloadVbs(vbs,(testMode?"envio_multas_TESTE_":"envio_multas_")+dataStr+".vbs");
+    setScriptMsg({qtd:comEmail.length,semEmail:semEmail,testMode:testMode});
+  },[porForn,contacts,assunto,corpo,testMode,testEmail]);
+
+  const entrar=useCallback(async()=>{
+    setAuthStatus("signing_in");setAuthError(null);
+    try{
+      await graphLogin();
+      const app=getMsal();
+      const acc=app.getAllAccounts()[0];
+      setAuthAccount(acc);
+      setAuthStatus("signed_in");
+    }catch(e){
+      setAuthStatus("error");setAuthError(e.message||String(e));
+    }
+  },[]);
+
+  const enviarViaGraph=useCallback(async()=>{
+    const app=getMsal();
+    const acc=app&&app.getAllAccounts()[0];
+    if(!acc){await entrar();return;}
+    const comEmail=porForn.filter(([f])=>(contacts.fornMap[f]||[]).length>0);
+    if(testMode&&!/\S+@\S+\.\S+/.test(testEmail))return;
+    setSendState({sending:true,total:comEmail.length,done:0,falhas:0,log:[]});
+    for(const [forn,linhas] of comEmail){
+      try{
+        const tokRes=await app.acquireTokenSilent({scopes:GRAPH_SCOPES,account:acc});
+        const tos=testMode?[testEmail]:(contacts.fornMap[forn]||[]);
+        const ccs=testMode?[]:(contacts.cc||[]);
+        let subj=renderTpl(assunto,forn,linhas);
+        if(testMode) subj="[TESTE] "+subj;
+        const body=renderHtmlBody(corpo,forn,linhas);
+        await graphSendMail(tokRes.accessToken,tos,ccs,subj,body);
+        setSendState(s=>({...s,done:s.done+1,log:[...s.log,{forn,ok:true}]}));
+      }catch(e){
+        setSendState(s=>({...s,done:s.done+1,falhas:s.falhas+1,log:[...s.log,{forn,ok:false,erro:e.message||String(e)}]}));
+      }
+    }
+    setSendState(s=>({...s,sending:false}));
+  },[porForn,contacts,assunto,corpo,testMode,testEmail,entrar]);
+
+  const novaSimulacao=useCallback(()=>{
+    setFiles({multas:null,emails:null});
+    setContacts({cc:[],fornMap:{}});
+    setRows([]);setSelected(new Set());
+    setError(null);setLoading(false);setScriptMsg(null);
+    setSomenteSim(true);setBusca("");
+    setPage("upload");
+  },[]);
+
+  // ===================== PÁGINA: UPLOAD =====================
+  if(page==="upload") return (
+    <div style={{...sans,background:T.bg0,color:T.body,minHeight:"100vh",padding:"20px 16px 48px"}}>
+      <div style={{maxWidth:720,margin:"0 auto"}}>
+        <div style={{marginBottom:22}}>
+          <div style={{...mono,fontSize:9.5,letterSpacing:"0.12em",color:T.copper,textTransform:"uppercase",marginBottom:4}}>Grupo Energisa</div>
+          <h1 style={{fontSize:24,fontWeight:600,color:T.bright}}>Multas — Envio a Fornecedores</h1>
+          <p style={{fontSize:12.5,color:T.muted,marginTop:6}}>Carregue a planilha de multas e a planilha de e-mails dos fornecedores para começar.</p>
+        </div>
+
+        <div style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,padding:"18px 20px",display:"flex",flexDirection:"column",gap:14}}>
+          <UploadZone label="Planilha de Multas" hint="Colunas B,C,K,L,M,N,Q,W,Z,AA (cabeçalho na linha 1)" file={files.multas} onFile={handleFile("multas")} ok={!!files.multas}/>
+          <UploadZone label="E-mails dos Fornecedores" hint="Linha CC: cópia fixa | Demais: Nome Fornecedor · E-mail" file={files.emails} onFile={handleFile("emails")} ok={!!files.emails}/>
+          {files.emails&&(
+            <div style={{display:"flex",flexDirection:"column",gap:3,marginTop:-6}}>
+              {contacts.cc.length>0&&<div style={{...mono,fontSize:10,color:T.blueL}}>CC: {contacts.cc.join(", ")}</div>}
+              <div style={{...mono,fontSize:10,color:T.muted}}>{Object.keys(contacts.fornMap).length} fornecedor(es) com e-mail</div>
+            </div>
+          )}
+          {loading&&<div style={{fontSize:12,color:T.muted}}>Carregando planilha…</div>}
+          {error&&<div style={{fontSize:12,color:T.danger,background:T.danger+"12",border:"1px solid "+T.danger+"33",borderRadius:6,padding:"9px 12px"}}>⚠ {error}</div>}
+          {rows.length>0&&(
+            <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",borderTop:"1px solid "+T.border,paddingTop:14}}>
+              <div style={{fontSize:12,color:T.okL,fontWeight:600}}>✓ {rows.length} multa(s) carregada(s) · {rows.filter(r=>r.aplicar).length} com SIM em "Aplicar multa?"</div>
+              <button onClick={()=>setPage("revisao")} style={{...sans,background:T.blue,border:"none",borderRadius:7,padding:"11px 22px",color:"#fff",fontSize:13,fontWeight:600,cursor:"pointer"}}>
+                Continuar →
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  // ===================== PÁGINA: REVISÃO / SELEÇÃO =====================
+  if(page==="revisao") return (
+    <div style={{...sans,background:T.bg0,color:T.body,minHeight:"100vh",padding:"20px 16px 48px"}}>
+      <div style={{display:"flex",alignItems:"center",gap:14,marginBottom:18,flexWrap:"wrap"}}>
+        <button onClick={novaSimulacao} style={{...sans,background:T.bg2,border:"1px solid "+T.border,borderRadius:6,padding:"7px 14px",color:T.muted,fontSize:12,cursor:"pointer"}}>← Nova planilha</button>
+        <div>
+          <div style={{...mono,fontSize:9.5,letterSpacing:"0.12em",color:T.copper,textTransform:"uppercase",marginBottom:4}}>Revisão</div>
+          <h1 style={{fontSize:22,fontWeight:600,color:T.bright}}>Multas Carregadas</h1>
+        </div>
+        <span style={{marginLeft:"auto",...mono,fontSize:11,color:T.muted}}>{rows.length} linha(s)</span>
+        <button onClick={()=>setPage("envio")} disabled={!selecionadas.length}
+          style={{...sans,background:selecionadas.length?T.blue:T.bg3,border:"none",borderRadius:7,padding:"9px 18px",color:selecionadas.length?"#fff":"#aaa",fontSize:12.5,fontWeight:600,cursor:selecionadas.length?"pointer":"not-allowed"}}>
+          Ir para envio ({selecionadas.length} selecionada{selecionadas.length===1?"":"s"}) →
+        </button>
+      </div>
+
+      <div style={{display:"flex",gap:8,marginBottom:12,alignItems:"stretch",flexWrap:"wrap"}}>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:8,flex:1,minWidth:400}}>
+          <Kpi label="Total de multas" value={totals.total} color={T.body}/>
+          <Kpi label="Selecionadas p/ envio" value={totals.selecionadas} color={T.okL}/>
+          <Kpi label="Valor selecionado" value={fmtMoney(totals.valorSelecionado)} color={T.copperL}/>
+          <Kpi label="Fornecedores" value={totals.fornecedores} color={T.blueL}/>
+        </div>
+      </div>
+
+      <div style={{display:"flex",gap:8,marginBottom:12,flexWrap:"wrap",alignItems:"center"}}>
+        <button onClick={selecionarSomenteSim} style={{...sans,background:T.blue,border:"none",borderRadius:7,padding:"9px 16px",color:"#fff",fontSize:12,fontWeight:600,cursor:"pointer"}}>
+          ✓ Selecionar apenas "SIM"
+        </button>
+        <button onClick={selecionarTodos} style={{...sans,background:T.bg1,border:"1px solid "+T.border,borderRadius:7,padding:"9px 16px",color:T.muted,fontSize:12,cursor:"pointer"}}>Selecionar todas</button>
+        <button onClick={limparSelecao} style={{...sans,background:T.bg1,border:"1px solid "+T.border,borderRadius:7,padding:"9px 16px",color:T.muted,fontSize:12,cursor:"pointer"}}>Limpar seleção</button>
+        <label style={{display:"flex",alignItems:"center",gap:6,fontSize:12,color:T.muted,marginLeft:8,cursor:"pointer"}}>
+          <input type="checkbox" checked={somenteSim} onChange={e=>setSomenteSim(e.target.checked)}/> Mostrar somente linhas com SIM
+        </label>
+        <input value={busca} onChange={e=>setBusca(e.target.value)} placeholder="Buscar fornecedor ou nota fiscal…"
+          style={{...sans,marginLeft:"auto",background:T.bg1,border:"1px solid "+T.border,borderRadius:6,padding:"8px 12px",fontSize:12,outline:"none",minWidth:220}}/>
+      </div>
+
+      <div style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,overflow:"auto"}}>
+        <div style={{display:"grid",gridTemplateColumns:"40px 1.3fr 70px 70px 90px 90px 90px 80px 100px 90px 90px 60px",padding:"9px 12px",borderBottom:"1px solid "+T.border,background:T.bg2,...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",letterSpacing:"0.03em"}}>
+          <span></span><span>Fornecedor</span><span>Energisa</span><span>OCM</span><span>Nota Fiscal</span><span>Emissão</span><span>Entrega</span><span style={{textAlign:"right"}}>Atraso</span><span style={{textAlign:"right"}}>Valor Multa</span><span>Vencimento</span><span>Prazo Pgto</span><span style={{textAlign:"center"}}>AA</span>
+        </div>
+        {filtered.map(r=>(
+          <div key={r.id} style={{display:"grid",gridTemplateColumns:"40px 1.3fr 70px 70px 90px 90px 90px 80px 100px 90px 90px 60px",padding:"8px 12px",borderBottom:"1px solid "+T.border,fontSize:11.5,alignItems:"center"}}>
+            <input type="checkbox" checked={selected.has(r.id)} onChange={()=>toggleRow(r.id)}/>
+            <span style={{color:T.bright,paddingRight:6}}>{r.fornecedor}</span>
+            <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.energisa}</span>
+            <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.ocm}</span>
+            <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.notaFiscal}</span>
+            <span style={{...mono,fontSize:10.5,color:T.muted}}>{fmtDate(r.dataEmissao)}</span>
+            <span style={{...mono,fontSize:10.5,color:T.muted}}>{fmtDate(r.dataEntrega)}</span>
+            <span style={{...mono,fontSize:10.5,textAlign:"right",color:T.warnL}}>{fmtInt(r.diasAtraso)}</span>
+            <span style={{...mono,fontSize:10.5,textAlign:"right",fontWeight:600,color:T.copperL}}>{fmtMoney(r.valorMulta)}</span>
+            <span style={{...mono,fontSize:10.5,color:T.muted}}>{fmtDate(r.vencimento)}</span>
+            <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.prazoPagamento}</span>
+            <span style={{textAlign:"center"}}><Tag label={r.aplicar?"Sim":"Não"} color={r.aplicar?T.okL:T.muted}/></span>
+          </div>
+        ))}
+        {filtered.length===0&&<div style={{padding:20,fontSize:12,color:T.muted,textAlign:"center"}}>Nenhuma linha corresponde ao filtro atual.</div>}
+      </div>
+    </div>
+  );
+
+  // ===================== PÁGINA: ENVIO =====================
+  return (
+    <div style={{...sans,background:T.bg0,color:T.body,minHeight:"100vh",padding:"20px 16px 48px"}}>
+      <div style={{display:"flex",alignItems:"center",gap:14,marginBottom:18,flexWrap:"wrap"}}>
+        <button onClick={()=>setPage("revisao")} style={{...sans,background:T.bg2,border:"1px solid "+T.border,borderRadius:6,padding:"7px 14px",color:T.muted,fontSize:12,cursor:"pointer"}}>← Voltar</button>
+        <div>
+          <div style={{...mono,fontSize:9.5,letterSpacing:"0.12em",color:T.copper,textTransform:"uppercase",marginBottom:4}}>Tela de Envio</div>
+          <h1 style={{fontSize:22,fontWeight:600,color:T.bright}}>Resumo por Fornecedor</h1>
+        </div>
+        <span style={{marginLeft:"auto",...mono,fontSize:11,color:T.muted}}>{porForn.length} fornecedores · {selecionadas.length} multa(s)</span>
+      </div>
+
+      <div style={{background:T.bg1,border:"1px solid "+(inTeams?T.ok+"55":T.border),borderRadius:10,marginBottom:14,padding:"14px 18px"}}>
+        <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
+          <div style={{...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",letterSpacing:"0.07em"}}>Disparo automático · Microsoft Graph {inTeams?"(rodando no Teams)":"(fora do Teams)"}</div>
+        </div>
+
+        {!inTeams&&(
+          <div style={{fontSize:11.5,color:T.muted,background:T.bg2,border:"1px solid "+T.border,borderRadius:6,padding:"9px 12px",marginBottom:10,lineHeight:1.5}}>
+            Este modo de envio só funciona quando o app está aberto dentro do Microsoft Teams (e o Azure AD já configurado pelo TI). Fora do Teams, use o script .vbs abaixo.
+          </div>
+        )}
+
+        {authStatus!=="signed_in"?(
+          <button onClick={entrar} disabled={authStatus==="signing_in"}
+            style={{...sans,background:T.blue,border:"none",borderRadius:7,padding:"11px 20px",color:"#fff",fontSize:13,fontWeight:600,cursor:authStatus==="signing_in"?"wait":"pointer"}}>
+            {authStatus==="signing_in"?"Entrando…":"Entrar com sua conta Microsoft"}
+          </button>
+        ):(
+          <div style={{fontSize:11.5,color:T.okL,marginBottom:10}}>✓ Conectado como {authAccount&&(authAccount.username||authAccount.name)}</div>
+        )}
+        {authStatus==="error"&&<div style={{fontSize:11,color:T.danger,marginTop:8}}>⚠ {authError}</div>}
+
+        {authStatus==="signed_in"&&(
+          <div style={{marginTop:10,display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
+            <button onClick={enviarViaGraph} disabled={!files.emails||(sendState&&sendState.sending)||(testMode&&!/\S+@\S+\.\S+/.test(testEmail))}
+              style={{...sans,background:(!files.emails||(testMode&&!/\S+@\S+\.\S+/.test(testEmail)))?T.bg3:(testMode?T.blue:T.danger),border:"none",borderRadius:7,padding:"11px 20px",color:(!files.emails||(testMode&&!/\S+@\S+\.\S+/.test(testEmail)))?"#aaa":"#fff",fontSize:13,fontWeight:600,cursor:(!files.emails||(sendState&&sendState.sending))?"not-allowed":"pointer",whiteSpace:"nowrap"}}>
+              {sendState&&sendState.sending?"Enviando… ("+sendState.done+"/"+sendState.total+")":"✉ Enviar agora ("+porForn.filter(([f])=>(contacts.fornMap[f]||[]).length>0).length+" fornecedor(es))"}
+            </button>
+          </div>
+        )}
+
+        {sendState&&!sendState.sending&&(
+          <div style={{marginTop:12,fontSize:11.5,lineHeight:1.7}}>
+            <div style={{color:sendState.falhas>0?T.warnL:T.okL,fontWeight:600,marginBottom:4}}>
+              {sendState.falhas>0?"⚠ Concluído com falhas: ":"✓ Concluído: "}{sendState.done-sendState.falhas} enviado(s){sendState.falhas>0?(", "+sendState.falhas+" falha(s)"):""}
+            </div>
+            {sendState.log.filter(l=>!l.ok).map((l,i)=>(
+              <div key={i} style={{...mono,fontSize:10.5,color:T.danger}}>✗ {l.forn}: {l.erro}</div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,marginBottom:14,padding:"14px 18px",display:"flex",gap:20,flexWrap:"wrap",alignItems:"flex-start"}}>
+        <div style={{flex:1,minWidth:260}}>
+          <div style={{...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:8}}>Planilha de e-mails</div>
+          <UploadZone label="E-mails dos Fornecedores" hint="Linha CC: cópia fixa | Demais: Nome Fornecedor · E-mail" file={files.emails} onFile={handleFile("emails")} ok={!!files.emails}/>
+          {files.emails&&(
+            <div style={{marginTop:8,display:"flex",flexDirection:"column",gap:3}}>
+              {contacts.cc.length>0&&<div style={{...mono,fontSize:10,color:T.blueL}}>CC: {contacts.cc.join(", ")}</div>}
+              <div style={{...mono,fontSize:10,color:T.muted}}>{Object.keys(contacts.fornMap).length} fornecedor(es) com e-mail</div>
+              {porForn.filter(([f])=>!contacts.fornMap[f]).map(([f])=>(
+                <div key={f} style={{...mono,fontSize:10,color:T.warnL}}>⚠ sem e-mail: {f}</div>
+              ))}
+            </div>
+          )}
+        </div>
+        <div style={{display:"flex",flexDirection:"column",gap:10,minWidth:300}}>
+          <div style={{...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",letterSpacing:"0.07em"}}>Disparo via script local · Outlook Clássico (fallback)</div>
+          <div onClick={()=>setTestMode(v=>!v)} style={{display:"flex",alignItems:"center",gap:9,cursor:"pointer",userSelect:"none"}}>
+            <div style={{width:36,height:20,borderRadius:10,background:testMode?T.warn:T.ok,position:"relative",transition:"all .15s",flexShrink:0}}>
+              <div style={{position:"absolute",top:2,left:testMode?2:18,width:16,height:16,borderRadius:"50%",background:"#fff",transition:"all .15s"}}/>
+            </div>
+            <span style={{fontSize:12.5,color:T.body,fontWeight:600}}>{testMode?"Modo teste — envia tudo para mim":"Envio real aos fornecedores"}</span>
+          </div>
+          {testMode&&(
+            <input value={testEmail} onChange={e=>setTestEmail(e.target.value)} placeholder="seu.email@energisa.com.br"
+              style={{...sans,background:T.bg3,border:"1px solid "+(/\S+@\S+\.\S+/.test(testEmail)?T.ok:T.border),borderRadius:5,padding:"9px 12px",color:T.bright,fontSize:12.5,outline:"none"}}/>
+          )}
+          {!testMode&&(
+            <div style={{fontSize:10.5,color:T.danger,background:T.danger+"12",border:"1px solid "+T.danger+"33",borderRadius:5,padding:"7px 10px",lineHeight:1.45}}>
+              ⚠ Ao executar o script, os e-mails vão <strong>direto aos fornecedores</strong>, sem revisão.
+            </div>
+          )}
+          <button onClick={gerarScript} disabled={!files.emails||(testMode&&!/\S+@\S+\.\S+/.test(testEmail))}
+            style={{...sans,background:(!files.emails||(testMode&&!/\S+@\S+\.\S+/.test(testEmail)))?T.bg3:(testMode?T.blue:T.danger),border:"none",borderRadius:7,padding:"11px 20px",color:(!files.emails||(testMode&&!/\S+@\S+\.\S+/.test(testEmail)))?"#aaa":"#fff",fontSize:13,fontWeight:600,cursor:(!files.emails||(testMode&&!/\S+@\S+\.\S+/.test(testEmail)))?"not-allowed":"pointer",whiteSpace:"nowrap"}}>
+            ⬇ Gerar script de envio (.vbs)
+          </button>
+        </div>
+      </div>
+
+      {scriptMsg&&(
+        <div style={{background:T.bg1,border:"1px solid "+(scriptMsg.erro?T.danger+"55":T.ok+"55"),borderRadius:10,marginBottom:14,padding:"14px 18px"}}>
+          {scriptMsg.erro?(
+            <div style={{...mono,fontSize:12,color:T.danger}}>⚠ {scriptMsg.erro}</div>
+          ):(
+            <div style={{display:"flex",flexDirection:"column",gap:9}}>
+              <div style={{fontSize:12.5,color:T.okL,fontWeight:600}}>✓ Script gerado — {scriptMsg.qtd} e-mail(s){scriptMsg.testMode?" · MODO TESTE":""}</div>
+              <div style={{fontSize:11.5,color:T.body,lineHeight:1.8}}>
+                <strong style={{color:T.bright}}>Como usar:</strong><br/>
+                1. Deixe o <strong>Outlook Clássico</strong> aberto.<br/>
+                2. Abra a pasta <em>Downloads</em> e localize <code style={{...mono,background:T.bg3,padding:"1px 6px",borderRadius:3,fontSize:11}}>envio_multas{scriptMsg.testMode?"_TESTE":""}_DD-MM-AAAA.vbs</code>.<br/>
+                3. <strong>Duplo-clique</strong> no arquivo. {scriptMsg.testMode?"Os e-mails chegarão todos ao seu endereço de teste.":"Os e-mails serão enviados diretamente aos fornecedores."}<br/>
+                4. Ao final, uma janela mostra a contagem de enviados / falhas.
+              </div>
+              {scriptMsg.testMode&&<div style={{fontSize:11,color:T.warnL,background:T.warn+"12",border:"1px solid "+T.warn+"33",borderRadius:5,padding:"8px 11px",lineHeight:1.5}}>Confira o resultado na sua caixa de entrada. Estando tudo certo, desligue o <strong>Modo teste</strong> e gere novamente para o envio real.</div>}
+              {scriptMsg.semEmail&&scriptMsg.semEmail.length>0&&<div style={{...mono,fontSize:10.5,color:T.warnL}}>⚠ Sem e-mail (ignorados no script): {scriptMsg.semEmail.join(" · ")}</div>}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,marginBottom:14,overflow:"hidden"}}>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"11px 18px",borderBottom:"1px solid "+T.border}}>
+          <span style={{...mono,fontSize:10,color:T.copper,textTransform:"uppercase",letterSpacing:"0.08em"}}>Template do E-mail</span>
+          <span style={{fontSize:11,color:T.muted}}>Variáveis: {"{{fornecedor}}"} · {"{{data_envio}}"} · {"{{tabela}}"}</span>
+        </div>
+        <div style={{padding:"14px 18px",display:"flex",flexDirection:"column",gap:10}}>
+          <div>
+            <div style={{...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",marginBottom:6}}>Assunto</div>
+            <input value={assunto} onChange={e=>setAss(e.target.value)} style={{width:"100%",background:T.bg3,border:"1px solid "+T.border,borderRadius:5,padding:"8px 12px",color:T.bright,fontSize:12.5,outline:"none"}}/>
+          </div>
+          <div>
+            <div style={{...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",marginBottom:6}}>Corpo</div>
+            <textarea value={corpo} onChange={e=>setCorp(e.target.value)} rows={8}
+              style={{width:"100%",background:T.bg3,border:"1px solid "+T.border,borderRadius:5,padding:"10px 12px",color:T.bright,fontSize:12,outline:"none",resize:"vertical",lineHeight:1.7}}/>
+          </div>
+          {porForn.length>0&&(()=>{
+            const[forn,linhas]=porForn[0];
+            return(
+              <details>
+                <summary style={{...mono,fontSize:10,color:T.muted,cursor:"pointer",userSelect:"none"}}>▶ Prévia HTML — {forn}</summary>
+                <div style={{marginTop:10,background:"#fff",border:"1px solid "+T.border,borderRadius:6,padding:"14px 16px"}}>
+                  <div style={{fontSize:11,color:T.muted,marginBottom:10,borderBottom:"1px solid "+T.border,paddingBottom:8}}><strong style={{color:T.body}}>Assunto:</strong> {renderTpl(assunto,forn,linhas)}</div>
+                  <div style={{overflowX:"auto"}} dangerouslySetInnerHTML={{__html:renderHtmlBody(corpo,forn,linhas)}}/>
+                </div>
+              </details>
+            );
+          })()}
+        </div>
+      </div>
+
+      {porForn.map(([forn,linhas])=>(
+        <div key={forn} style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,marginBottom:12,overflow:"hidden"}}>
+          <div style={{padding:"11px 18px",borderBottom:"1px solid "+T.border,display:"flex",alignItems:"center",gap:14,flexWrap:"wrap"}}>
+            <span style={{fontSize:13,fontWeight:600,color:T.bright}}>{forn}</span>
+            {contacts.fornMap[forn]?<div style={{...mono,fontSize:10,color:T.okL}}>TO: {contacts.fornMap[forn].join(", ")}</div>:<div style={{...mono,fontSize:10,color:T.warnL}}>⚠ sem e-mail</div>}
+            {contacts.cc.length>0&&<div style={{...mono,fontSize:10,color:T.blueL}}>CC: {contacts.cc.join(", ")}</div>}
+            <div style={{marginLeft:"auto",display:"flex",gap:16}}>
+              <div style={{textAlign:"right"}}>
+                <div style={{...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",marginBottom:2}}>Multas</div>
+                <div style={{...mono,fontSize:16,fontWeight:600,color:T.bright}}>{linhas.length}</div>
+              </div>
+              <div style={{textAlign:"right"}}>
+                <div style={{...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",marginBottom:2}}>Valor Total</div>
+                <div style={{...mono,fontSize:16,fontWeight:600,color:T.copperL}}>{fmtMoney(linhas.reduce((s,r)=>s+(r.valorMulta||0),0))}</div>
+              </div>
+            </div>
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"90px 70px 100px 100px 100px 80px 110px 100px 90px",padding:"7px 18px",borderBottom:"1px solid "+T.border,...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",letterSpacing:"0.04em"}}>
+            <span>Energisa</span><span>OCM</span><span>Nota Fiscal</span><span>Emissão</span><span>Entrega</span><span style={{textAlign:"right"}}>Atraso</span><span style={{textAlign:"right"}}>Valor Multa</span><span>Vencimento</span><span>Prazo Pgto</span>
+          </div>
+          {linhas.map(r=>(
+            <div key={r.id} style={{display:"grid",gridTemplateColumns:"90px 70px 100px 100px 100px 80px 110px 100px 90px",padding:"9px 18px",borderBottom:"1px solid "+T.border,fontSize:12,alignItems:"center"}}>
+              <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.energisa}</span>
+              <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.ocm}</span>
+              <span style={{...mono,fontSize:10.5,color:T.body}}>{r.notaFiscal}</span>
+              <span style={{...mono,fontSize:10.5,color:T.muted}}>{fmtDate(r.dataEmissao)}</span>
+              <span style={{...mono,fontSize:10.5,color:T.muted}}>{fmtDate(r.dataEntrega)}</span>
+              <span style={{...mono,textAlign:"right",fontSize:11,color:T.warnL}}>{fmtInt(r.diasAtraso)}</span>
+              <span style={{...mono,textAlign:"right",fontWeight:600,fontSize:12,color:T.copperL}}>{fmtMoney(r.valorMulta)}</span>
+              <span style={{...mono,fontSize:10.5,color:T.muted}}>{fmtDate(r.vencimento)}</span>
+              <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.prazoPagamento}</span>
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<MultasApp/>);
+</script>
+</body>
+</html>
