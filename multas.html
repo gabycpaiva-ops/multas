@@ -135,7 +135,7 @@ function vbsAssign(varName,str){
 
 function escHtml(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
 
-function renderTpl(tpl, forn, linhas) {
+function renderTpl(tpl, forn, linhas, classesStr) {
   const dataEnvio = new Date().toLocaleDateString("pt-BR");
   const header = TABLE_COLS.map(c=>c.th).join(" | ");
   const sep    = header.split(" | ").map(h=>"-".repeat(Math.max(h.length,3))).join("|");
@@ -149,6 +149,7 @@ function renderTpl(tpl, forn, linhas) {
   return tpl
     .replace(/\{\{fornecedor\}\}/g, forn)
     .replace(/\{\{data_envio\}\}/g, dataEnvio)
+    .replace(/\{\{classes\}\}/g, classesStr||"")
     .replace(/\{\{tabela\}\}/g, tabela);
 }
 
@@ -171,20 +172,21 @@ function htmlTable(linhas){
     "<tr>"+ths+"</tr>"+body+"</table>";
 }
 
-function renderHtmlBody(tpl,forn,linhas){
+function renderHtmlBody(tpl,forn,linhas,classesStr){
   var dataEnvio=new Date().toLocaleDateString("pt-BR");
   var parts=String(tpl).split("{{tabela}}");
   var htmlParts=parts.map(function(p){
     return escHtml(p)
       .replace(/\{\{fornecedor\}\}/g,escHtml(forn))
       .replace(/\{\{data_envio\}\}/g,escHtml(dataEnvio))
+      .replace(/\{\{classes\}\}/g,escHtml(classesStr||""))
       .replace(/\n/g,"<br>");
   });
   return "<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#2d4a66;line-height:1.6;\">"+
     htmlParts.join(htmlTable(linhas))+"</div>";
 }
 
-function buildVbs(porForn,contacts,assunto,corpo,testMode,testEmail){
+function buildVbs(groups,contacts,assunto,corpo,testMode,testEmail){
   var L=[];
   L.push("' Script de envio automatico - Multas / Grupo Energisa");
   L.push("' Gerado pelo app. Requer Outlook Classico aberto. Duplo-clique para executar.");
@@ -199,17 +201,18 @@ function buildVbs(porForn,contacts,assunto,corpo,testMode,testEmail){
   L.push("  MsgBox \"Nao foi possivel abrir o Outlook. Abra o Outlook Classico e execute novamente.\", vbCritical, \"Multas\"");
   L.push("  WScript.Quit");
   L.push("End If");
-  porForn.forEach(function(entry){
-    var forn=entry[0], linhas=entry[1];
-    var tos=(contacts.fornMap[forn]||[]);
+  groups.forEach(function(g){
+    var forn=g.fornecedor, linhas=g.linhas;
+    var tos=g.emails||[];
     if(!tos.length) return;
     var toStr=testMode?String(testEmail||""):tos.join("; ");
     var ccStr=testMode?"":((contacts.cc||[]).join("; "));
-    var subj=renderTpl(assunto,forn,linhas);
+    var classesStr=g.classes.join(" / ");
+    var subj=renderTpl(assunto,forn,linhas,classesStr);
     if(testMode) subj="[TESTE] "+subj;
-    var body=renderHtmlBody(corpo,forn,linhas);
+    var body=renderHtmlBody(corpo,forn,linhas,classesStr);
     L.push("");
-    L.push("' ===================== "+String(forn).replace(/[\r\n]/g," ")+" =====================");
+    L.push("' ===================== "+String(forn).replace(/[\r\n]/g," ")+(g.dividido?" ("+classesStr+")":"")+" =====================");
     L.push("On Error Resume Next");
     L.push("Set mail = ol.CreateItem(0)");
     L.push("mail.To = \""+toStr.replace(/"/g,"\"\"")+"\"");
@@ -250,8 +253,8 @@ function readWb(file){
   });
 }
 
-// Colunas: B=Energisa C=OCM E=Fornecedor K=Nota Fiscal L=Data Emissão
-// M=Data Efetiva Entrega N=Dias Atraso Q=Valor Multa W=Vencimento Z=Prazo Pagamento AA=Aplicar multa?
+// Colunas: B=Energisa C=OCM D=Cód. Credor E=Fornecedor K=Nota Fiscal L=Data Emissão
+// M=Data Efetiva Entrega N=Dias Atraso Q=Valor Multa W=Vencimento X=Classe Material Z=Prazo Pagamento AA=Aplicar multa?
 function parseMultas(wb){
   var ws=wb.Sheets[wb.SheetNames[0]];
   var rows=XLSX.utils.sheet_to_json(ws,{header:1,defval:null});
@@ -265,6 +268,7 @@ function parseMultas(wb){
     out.push({
       id:i,
       fornecedor:forn,
+      codCredor:r[3],
       energisa:r[1],
       ocm:r[2],
       notaFiscal:r[10],
@@ -273,22 +277,100 @@ function parseMultas(wb){
       diasAtraso:r[13],
       valorMulta:parseFloat(r[16])||0,
       vencimento:r[22] instanceof Date?r[22]:null,
+      classe:String(r[23]||"").trim()||"—",
       prazoPagamento:r[25],
       aplicar:aaRaw==="sim",
     });
   }
   return out;
 }
+// Planilha de e-mails — colunas:
+//   A) Código do Credor (ou "CC" na linha especial de cópia fixa)
+//   B) Fornecedor (nome, só para conferência visual — o casamento real é pelo código)
+//   C) Classe (opcional) — se vazia, o(s) e-mail(s) valem para TODAS as classes desse credor
+//   D em diante) E-mail(s)
+// Linha especial "CC" na coluna A: e-mails fixos em cópia para todos os envios (a partir da coluna B).
+// O casamento por Código do Credor evita erro de correspondência quando o nome do fornecedor
+// está escrito de forma diferente entre as duas planilhas.
 function parseEmails(wb){
   var rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,defval:null});
-  var cc=[],fornMap={};
+  var cc=[],codMap={},fornMap={};
   for(var i=0;i<rows.length;i++){
-    var r=rows[i],col0=String(r[0]||"").trim(),col1=String(r[1]||"").trim();
-    if(!col0&&!col1)continue;
-    if(col0.toUpperCase()==="CC"){r.slice(1).forEach(function(v){var e=String(v||"").trim();if(e.includes("@"))cc.push(e);});}
-    else if(col0&&col1.includes("@")){if(!fornMap[col0])fornMap[col0]=[];fornMap[col0].push(col1);r.slice(2).forEach(function(v){var e=String(v||"").trim();if(e.includes("@"))fornMap[col0].push(e);});}
+    var r=rows[i],col0=String(r[0]||"").trim();
+    if(!col0)continue;
+    if(col0.toUpperCase()==="CC"){
+      r.slice(1).forEach(function(v){var e=String(v||"").trim();if(e.includes("@"))cc.push(e);});
+      continue;
+    }
+    var codigo=col0;
+    var forn=String(r[1]||"").trim();
+    var col2=String(r[2]||"").trim();
+    var temClasse = col2 && !col2.includes("@");
+    var classeKey = temClasse ? col2 : "*";
+    var emailsStart = temClasse ? 3 : 2;
+    var emails=[];
+    r.slice(emailsStart).forEach(function(v){var e=String(v||"").trim();if(e.includes("@"))emails.push(e);});
+    if(!emails.length)continue;
+    if(!codMap[codigo])codMap[codigo]={};
+    if(!codMap[codigo][classeKey])codMap[codigo][classeKey]=[];
+    codMap[codigo][classeKey]=codMap[codigo][classeKey].concat(emails);
+    if(forn){
+      if(!fornMap[forn])fornMap[forn]={};
+      if(!fornMap[forn][classeKey])fornMap[forn][classeKey]=[];
+      fornMap[forn][classeKey]=fornMap[forn][classeKey].concat(emails);
+    }
   }
-  return{cc:cc,fornMap:fornMap};
+  return{cc:cc,codMap:codMap,fornMap:fornMap};
+}
+// Resolve os e-mails de uma multa para uma classe específica.
+// 1º tenta pelo Código do Credor (chave confiável); se não achar, cai pelo nome do fornecedor.
+// Dentro de cada fonte, usa o e-mail específico da classe se existir; senão o e-mail geral ("*").
+function resolveEmails(contacts, fornecedor, codCredor, classe){
+  var codKey=codCredor==null?"":String(codCredor).trim();
+  if(codKey&&contacts.codMap[codKey]){
+    var mc=contacts.codMap[codKey];
+    if(mc[classe]&&mc[classe].length)return mc[classe];
+    if(mc["*"]&&mc["*"].length)return mc["*"];
+  }
+  var mf=contacts.fornMap[fornecedor];
+  if(mf){
+    if(mf[classe]&&mf[classe].length)return mf[classe];
+    if(mf["*"]&&mf["*"].length)return mf["*"];
+  }
+  return[];
+}
+// Agrupa as multas selecionadas por fornecedor, e dentro de cada fornecedor separa
+// por conjunto de e-mails: classes que caem no mesmo e-mail viram um único envio;
+// classes com e-mails diferentes geram envios (grupos) separados.
+function buildGroups(linhasSelecionadas, contacts){
+  var byForn={};
+  linhasSelecionadas.forEach(function(r){ (byForn[r.fornecedor]=byForn[r.fornecedor]||[]).push(r); });
+  var groups=[];
+  Object.keys(byForn).sort(function(a,b){return a.localeCompare(b);}).forEach(function(forn){
+    var linhas=byForn[forn];
+    var byEmailKey={};
+    linhas.forEach(function(r){
+      var emails=resolveEmails(contacts,forn,r.codCredor,r.classe);
+      var key=emails.slice().sort().join("|")||"__sem_email__";
+      if(!byEmailKey[key])byEmailKey[key]={emails:emails,linhas:[],classes:[]};
+      byEmailKey[key].linhas.push(r);
+      if(byEmailKey[key].classes.indexOf(r.classe)===-1)byEmailKey[key].classes.push(r.classe);
+    });
+    var keys=Object.keys(byEmailKey);
+    keys.forEach(function(key,idx){
+      var g=byEmailKey[key];
+      groups.push({
+        groupId:forn+"__"+idx,
+        fornecedor:forn,
+        classes:g.classes,
+        emails:g.emails,
+        linhas:g.linhas,
+        dividido:keys.length>1,
+      });
+    });
+  });
+
+  return groups;
 }
 
 function Tag(props){
@@ -324,7 +406,7 @@ function Kpi(props){
 
 function MultasApp(){
   const [files,setFiles]=useState({multas:null,emails:null});
-  const [contacts,setContacts]=useState({cc:[],fornMap:{}});
+  const [contacts,setContacts]=useState({cc:[],codMap:{},fornMap:{}});
   const [rows,setRows]=useState([]);
   const [selected,setSelected]=useState(new Set());
   const [loading,setLoading]=useState(false);
@@ -394,21 +476,17 @@ function MultasApp(){
     fornecedores:new Set(selecionadas.map(r=>r.fornecedor)).size,
   }),[rows,selecionadas]);
 
-  const porForn=useMemo(()=>{
-    var map={};
-    selecionadas.forEach(r=>{ (map[r.fornecedor]=map[r.fornecedor]||[]).push(r); });
-    return Object.entries(map).sort((a,b)=>a[0].localeCompare(b[0]));
-  },[selecionadas]);
+  const groups=useMemo(()=>buildGroups(selecionadas,contacts),[selecionadas,contacts]);
 
   const gerarScript=useCallback(()=>{
-    const comEmail=porForn.filter(([f])=>(contacts.fornMap[f]||[]).length>0);
-    const semEmail=porForn.filter(([f])=>!(contacts.fornMap[f]||[]).length).map(([f])=>f);
+    const comEmail=groups.filter(g=>g.emails.length>0);
+    const semEmail=groups.filter(g=>!g.emails.length).map(g=>g.fornecedor);
     if(!comEmail.length){setScriptMsg({erro:"Nenhum fornecedor selecionado com e-mail cadastrado. Carregue a planilha de e-mails."});return;}
-    const vbs=buildVbs(porForn,contacts,assunto,corpo,testMode,testEmail);
+    const vbs=buildVbs(groups,contacts,assunto,corpo,testMode,testEmail);
     const dataStr=new Date().toLocaleDateString("pt-BR").replace(/\//g,"-");
     downloadVbs(vbs,(testMode?"envio_multas_TESTE_":"envio_multas_")+dataStr+".vbs");
     setScriptMsg({qtd:comEmail.length,semEmail:semEmail,testMode:testMode});
-  },[porForn,contacts,assunto,corpo,testMode,testEmail]);
+  },[groups,contacts,assunto,corpo,testMode,testEmail]);
 
   const entrar=useCallback(async()=>{
     setAuthStatus("signing_in");setAuthError(null);
@@ -427,17 +505,18 @@ function MultasApp(){
     const app=getMsal();
     const acc=app&&app.getAllAccounts()[0];
     if(!acc){await entrar();return;}
-    const comEmail=porForn.filter(([f])=>(contacts.fornMap[f]||[]).length>0);
+    const comEmail=groups.filter(g=>g.emails.length>0);
     if(testMode&&!/\S+@\S+\.\S+/.test(testEmail))return;
     setSendState({sending:true,total:comEmail.length,done:0,falhas:0,log:[]});
-    for(const [forn,linhas] of comEmail){
+    for(const g of comEmail){
+      const forn=g.fornecedor, linhas=g.linhas, classesStr=g.classes.join(" / ");
       try{
         const tokRes=await app.acquireTokenSilent({scopes:GRAPH_SCOPES,account:acc});
-        const tos=testMode?[testEmail]:(contacts.fornMap[forn]||[]);
+        const tos=testMode?[testEmail]:g.emails;
         const ccs=testMode?[]:(contacts.cc||[]);
-        let subj=renderTpl(assunto,forn,linhas);
+        let subj=renderTpl(assunto,forn,linhas,classesStr);
         if(testMode) subj="[TESTE] "+subj;
-        const body=renderHtmlBody(corpo,forn,linhas);
+        const body=renderHtmlBody(corpo,forn,linhas,classesStr);
         await graphSendMail(tokRes.accessToken,tos,ccs,subj,body);
         setSendState(s=>({...s,done:s.done+1,log:[...s.log,{forn,ok:true}]}));
       }catch(e){
@@ -445,11 +524,11 @@ function MultasApp(){
       }
     }
     setSendState(s=>({...s,sending:false}));
-  },[porForn,contacts,assunto,corpo,testMode,testEmail,entrar]);
+  },[groups,contacts,assunto,corpo,testMode,testEmail,entrar]);
 
   const novaSimulacao=useCallback(()=>{
     setFiles({multas:null,emails:null});
-    setContacts({cc:[],fornMap:{}});
+    setContacts({cc:[],codMap:{},fornMap:{}});
     setRows([]);setSelected(new Set());
     setError(null);setLoading(false);setScriptMsg(null);
     setSomenteSim(true);setBusca("");
@@ -468,11 +547,11 @@ function MultasApp(){
 
         <div style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,padding:"18px 20px",display:"flex",flexDirection:"column",gap:14}}>
           <UploadZone label="Planilha de Multas" hint="Colunas B,C,K,L,M,N,Q,W,Z,AA (cabeçalho na linha 1)" file={files.multas} onFile={handleFile("multas")} ok={!!files.multas}/>
-          <UploadZone label="E-mails dos Fornecedores" hint="Linha CC: cópia fixa | Demais: Nome Fornecedor · E-mail" file={files.emails} onFile={handleFile("emails")} ok={!!files.emails}/>
+          <UploadZone label="E-mails dos Fornecedores" hint="Cód. Credor · Fornecedor · [Classe opcional] · E-mail(s) | Linha CC: cópia fixa" file={files.emails} onFile={handleFile("emails")} ok={!!files.emails}/>
           {files.emails&&(
             <div style={{display:"flex",flexDirection:"column",gap:3,marginTop:-6}}>
               {contacts.cc.length>0&&<div style={{...mono,fontSize:10,color:T.blueL}}>CC: {contacts.cc.join(", ")}</div>}
-              <div style={{...mono,fontSize:10,color:T.muted}}>{Object.keys(contacts.fornMap).length} fornecedor(es) com e-mail</div>
+              <div style={{...mono,fontSize:10,color:T.muted}}>{Object.keys(contacts.codMap).length} fornecedor(es) com e-mail (por código)</div>
             </div>
           )}
           {loading&&<div style={{fontSize:12,color:T.muted}}>Carregando planilha…</div>}
@@ -529,13 +608,14 @@ function MultasApp(){
       </div>
 
       <div style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,overflow:"auto"}}>
-        <div style={{display:"grid",gridTemplateColumns:"40px 1.3fr 70px 70px 90px 90px 90px 80px 100px 90px 90px 60px",padding:"9px 12px",borderBottom:"1px solid "+T.border,background:T.bg2,...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",letterSpacing:"0.03em"}}>
-          <span></span><span>Fornecedor</span><span>Energisa</span><span>OCM</span><span>Nota Fiscal</span><span>Emissão</span><span>Entrega</span><span style={{textAlign:"right"}}>Atraso</span><span style={{textAlign:"right"}}>Valor Multa</span><span>Vencimento</span><span>Prazo Pgto</span><span style={{textAlign:"center"}}>AA</span>
+        <div style={{display:"grid",gridTemplateColumns:"40px 1.1fr 80px 70px 70px 90px 90px 90px 80px 100px 90px 90px 100px 60px",padding:"9px 12px",borderBottom:"1px solid "+T.border,background:T.bg2,...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",letterSpacing:"0.03em"}}>
+          <span></span><span>Fornecedor</span><span>Cód. Credor</span><span>Energisa</span><span>OCM</span><span>Nota Fiscal</span><span>Emissão</span><span>Entrega</span><span style={{textAlign:"right"}}>Atraso</span><span style={{textAlign:"right"}}>Valor Multa</span><span>Vencimento</span><span>Prazo Pgto</span><span>Classe</span><span style={{textAlign:"center"}}>AA</span>
         </div>
         {filtered.map(r=>(
-          <div key={r.id} style={{display:"grid",gridTemplateColumns:"40px 1.3fr 70px 70px 90px 90px 90px 80px 100px 90px 90px 60px",padding:"8px 12px",borderBottom:"1px solid "+T.border,fontSize:11.5,alignItems:"center"}}>
+          <div key={r.id} style={{display:"grid",gridTemplateColumns:"40px 1.1fr 80px 70px 70px 90px 90px 90px 80px 100px 90px 90px 100px 60px",padding:"8px 12px",borderBottom:"1px solid "+T.border,fontSize:11.5,alignItems:"center"}}>
             <input type="checkbox" checked={selected.has(r.id)} onChange={()=>toggleRow(r.id)}/>
             <span style={{color:T.bright,paddingRight:6}}>{r.fornecedor}</span>
+            <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.codCredor}</span>
             <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.energisa}</span>
             <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.ocm}</span>
             <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.notaFiscal}</span>
@@ -545,6 +625,7 @@ function MultasApp(){
             <span style={{...mono,fontSize:10.5,textAlign:"right",fontWeight:600,color:T.copperL}}>{fmtMoney(r.valorMulta)}</span>
             <span style={{...mono,fontSize:10.5,color:T.muted}}>{fmtDate(r.vencimento)}</span>
             <span style={{...mono,fontSize:10.5,color:T.muted}}>{r.prazoPagamento}</span>
+            <span style={{...mono,fontSize:10.5,color:T.blueL}}>{r.classe}</span>
             <span style={{textAlign:"center"}}><Tag label={r.aplicar?"Sim":"Não"} color={r.aplicar?T.okL:T.muted}/></span>
           </div>
         ))}
@@ -562,7 +643,7 @@ function MultasApp(){
           <div style={{...mono,fontSize:9.5,letterSpacing:"0.12em",color:T.copper,textTransform:"uppercase",marginBottom:4}}>Tela de Envio</div>
           <h1 style={{fontSize:22,fontWeight:600,color:T.bright}}>Resumo por Fornecedor</h1>
         </div>
-        <span style={{marginLeft:"auto",...mono,fontSize:11,color:T.muted}}>{porForn.length} fornecedores · {selecionadas.length} multa(s)</span>
+        <span style={{marginLeft:"auto",...mono,fontSize:11,color:T.muted}}>{totals.fornecedores} fornecedores · {groups.length} envio(s) · {selecionadas.length} multa(s)</span>
       </div>
 
       <div style={{background:T.bg1,border:"1px solid "+(inTeams?T.ok+"55":T.border),borderRadius:10,marginBottom:14,padding:"14px 18px"}}>
@@ -590,7 +671,7 @@ function MultasApp(){
           <div style={{marginTop:10,display:"flex",gap:10,alignItems:"center",flexWrap:"wrap"}}>
             <button onClick={enviarViaGraph} disabled={!files.emails||(sendState&&sendState.sending)||(testMode&&!/\S+@\S+\.\S+/.test(testEmail))}
               style={{...sans,background:(!files.emails||(testMode&&!/\S+@\S+\.\S+/.test(testEmail)))?T.bg3:(testMode?T.blue:T.danger),border:"none",borderRadius:7,padding:"11px 20px",color:(!files.emails||(testMode&&!/\S+@\S+\.\S+/.test(testEmail)))?"#aaa":"#fff",fontSize:13,fontWeight:600,cursor:(!files.emails||(sendState&&sendState.sending))?"not-allowed":"pointer",whiteSpace:"nowrap"}}>
-              {sendState&&sendState.sending?"Enviando… ("+sendState.done+"/"+sendState.total+")":"✉ Enviar agora ("+porForn.filter(([f])=>(contacts.fornMap[f]||[]).length>0).length+" fornecedor(es))"}
+              {sendState&&sendState.sending?"Enviando… ("+sendState.done+"/"+sendState.total+")":"✉ Enviar agora ("+groups.filter(g=>g.emails.length>0).length+" envio(s))"}
             </button>
           </div>
         )}
@@ -610,13 +691,13 @@ function MultasApp(){
       <div style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,marginBottom:14,padding:"14px 18px",display:"flex",gap:20,flexWrap:"wrap",alignItems:"flex-start"}}>
         <div style={{flex:1,minWidth:260}}>
           <div style={{...mono,fontSize:9.5,color:T.muted,textTransform:"uppercase",letterSpacing:"0.07em",marginBottom:8}}>Planilha de e-mails</div>
-          <UploadZone label="E-mails dos Fornecedores" hint="Linha CC: cópia fixa | Demais: Nome Fornecedor · E-mail" file={files.emails} onFile={handleFile("emails")} ok={!!files.emails}/>
+          <UploadZone label="E-mails dos Fornecedores" hint="Cód. Credor · Fornecedor · [Classe opcional] · E-mail(s) | Linha CC: cópia fixa" file={files.emails} onFile={handleFile("emails")} ok={!!files.emails}/>
           {files.emails&&(
             <div style={{marginTop:8,display:"flex",flexDirection:"column",gap:3}}>
               {contacts.cc.length>0&&<div style={{...mono,fontSize:10,color:T.blueL}}>CC: {contacts.cc.join(", ")}</div>}
-              <div style={{...mono,fontSize:10,color:T.muted}}>{Object.keys(contacts.fornMap).length} fornecedor(es) com e-mail</div>
-              {porForn.filter(([f])=>!contacts.fornMap[f]).map(([f])=>(
-                <div key={f} style={{...mono,fontSize:10,color:T.warnL}}>⚠ sem e-mail: {f}</div>
+              <div style={{...mono,fontSize:10,color:T.muted}}>{Object.keys(contacts.codMap).length} fornecedor(es) com e-mail (por código)</div>
+              {groups.filter(g=>!g.emails.length).map(g=>(
+                <div key={g.groupId} style={{...mono,fontSize:10,color:T.warnL}}>⚠ sem e-mail: {g.fornecedor}{g.dividido?" ("+g.classes.join(" / ")+")":""}</div>
               ))}
             </div>
           )}
@@ -669,7 +750,7 @@ function MultasApp(){
       <div style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,marginBottom:14,overflow:"hidden"}}>
         <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"11px 18px",borderBottom:"1px solid "+T.border}}>
           <span style={{...mono,fontSize:10,color:T.copper,textTransform:"uppercase",letterSpacing:"0.08em"}}>Template do E-mail</span>
-          <span style={{fontSize:11,color:T.muted}}>Variáveis: {"{{fornecedor}}"} · {"{{data_envio}}"} · {"{{tabela}}"}</span>
+          <span style={{fontSize:11,color:T.muted}}>Variáveis: {"{{fornecedor}}"} · {"{{data_envio}}"} · {"{{classes}}"} · {"{{tabela}}"}</span>
         </div>
         <div style={{padding:"14px 18px",display:"flex",flexDirection:"column",gap:10}}>
           <div>
@@ -681,14 +762,14 @@ function MultasApp(){
             <textarea value={corpo} onChange={e=>setCorp(e.target.value)} rows={8}
               style={{width:"100%",background:T.bg3,border:"1px solid "+T.border,borderRadius:5,padding:"10px 12px",color:T.bright,fontSize:12,outline:"none",resize:"vertical",lineHeight:1.7}}/>
           </div>
-          {porForn.length>0&&(()=>{
-            const[forn,linhas]=porForn[0];
+          {groups.length>0&&(()=>{
+            const g=groups[0], forn=g.fornecedor, linhas=g.linhas, classesStr=g.classes.join(" / ");
             return(
               <details>
-                <summary style={{...mono,fontSize:10,color:T.muted,cursor:"pointer",userSelect:"none"}}>▶ Prévia HTML — {forn}</summary>
+                <summary style={{...mono,fontSize:10,color:T.muted,cursor:"pointer",userSelect:"none"}}>▶ Prévia HTML — {forn}{g.dividido?" ("+classesStr+")":""}</summary>
                 <div style={{marginTop:10,background:"#fff",border:"1px solid "+T.border,borderRadius:6,padding:"14px 16px"}}>
-                  <div style={{fontSize:11,color:T.muted,marginBottom:10,borderBottom:"1px solid "+T.border,paddingBottom:8}}><strong style={{color:T.body}}>Assunto:</strong> {renderTpl(assunto,forn,linhas)}</div>
-                  <div style={{overflowX:"auto"}} dangerouslySetInnerHTML={{__html:renderHtmlBody(corpo,forn,linhas)}}/>
+                  <div style={{fontSize:11,color:T.muted,marginBottom:10,borderBottom:"1px solid "+T.border,paddingBottom:8}}><strong style={{color:T.body}}>Assunto:</strong> {renderTpl(assunto,forn,linhas,classesStr)}</div>
+                  <div style={{overflowX:"auto"}} dangerouslySetInnerHTML={{__html:renderHtmlBody(corpo,forn,linhas,classesStr)}}/>
                 </div>
               </details>
             );
@@ -696,11 +777,14 @@ function MultasApp(){
         </div>
       </div>
 
-      {porForn.map(([forn,linhas])=>(
-        <div key={forn} style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,marginBottom:12,overflow:"hidden"}}>
+      {groups.map(g=>{
+        const forn=g.fornecedor, linhas=g.linhas;
+        return(
+        <div key={g.groupId} style={{background:T.bg1,border:"1px solid "+T.border,borderRadius:10,marginBottom:12,overflow:"hidden"}}>
           <div style={{padding:"11px 18px",borderBottom:"1px solid "+T.border,display:"flex",alignItems:"center",gap:14,flexWrap:"wrap"}}>
             <span style={{fontSize:13,fontWeight:600,color:T.bright}}>{forn}</span>
-            {contacts.fornMap[forn]?<div style={{...mono,fontSize:10,color:T.okL}}>TO: {contacts.fornMap[forn].join(", ")}</div>:<div style={{...mono,fontSize:10,color:T.warnL}}>⚠ sem e-mail</div>}
+            {g.dividido&&<Tag label={"envio separado · "+g.classes.join(" / ")} color={T.warnL}/>}
+            {g.emails.length>0?<div style={{...mono,fontSize:10,color:T.okL}}>TO: {g.emails.join(", ")}</div>:<div style={{...mono,fontSize:10,color:T.warnL}}>⚠ sem e-mail</div>}
             {contacts.cc.length>0&&<div style={{...mono,fontSize:10,color:T.blueL}}>CC: {contacts.cc.join(", ")}</div>}
             <div style={{marginLeft:"auto",display:"flex",gap:16}}>
               <div style={{textAlign:"right"}}>
@@ -730,7 +814,7 @@ function MultasApp(){
             </div>
           ))}
         </div>
-      ))}
+      );})}
     </div>
   );
 }
